@@ -1,0 +1,520 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from io import BytesIO
+import logging
+from pathlib import Path
+from queue import Queue, Empty
+import tempfile
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import customtkinter as ctk
+from PIL import Image
+from . import __version__
+from . import landxml
+from .engine import MODES, Options, analyze, calculate
+from .model import GeometryError
+from .report import export_pdf
+from .view import render
+from .workflow import Workflow
+
+BG = ('#F2F5F7', '#111820')
+PANEL = ('#FFFFFF', '#1B2732')
+AUX = ('#E5ECEF', '#253541')
+TEXT = ('#172832', '#EDF3F5')
+MUTED = ('#526A76', '#AABCC5')
+ACCENT = ('#007F75', '#31C5B5')
+WARNING = ('#925B00', '#F1B85B')
+ERROR = ('#B23A35', '#F07B73')
+
+
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        ctk.set_appearance_mode('Dark')
+        self.title(f'HAŁDA | SaiyanPile {__version__}')
+        self.geometry('1500x900')
+        self.minsize(860, 680)
+        self.configure(fg_color=BG)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)
+        self.workflow = Workflow()
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='TIN')
+        self.queue = Queue()
+        self.busy = False
+        self.paths = {'top': None, 'bottom': None}
+        self.catalogs = {}
+        self.mesh_cache = {}  # at most two currently selected source meshes
+        self.preview_mesh = None
+        self.preview_data = None
+        self.angle = 45
+        self.narrow = None
+        self.input_controls = []
+        self.file_labels, self.surface_menus = {}, {}
+        self.mode = tk.StringVar(value=MODES['A'])
+        self.level = tk.StringVar(value='0.00')
+        self.fill_top = tk.BooleanVar(value=False)
+        self.fill_bottom = tk.BooleanVar(value=False)
+        self.accept = tk.BooleanVar(value=False)
+        self.theme = tk.BooleanVar(value=True)
+        self.build_ui()
+        self.level.trace_add('write', lambda *_: self.invalidate())
+        self.bind('<Configure>', self.on_resize)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.after(80, self.drain)
+        self.refresh()
+
+    def label(self, parent, text, **kwargs):
+        return ctk.CTkLabel(parent, text=text, text_color=TEXT, **kwargs)
+
+    def button(self, parent, text, command, primary=False, **kwargs):
+        b = ctk.CTkButton(parent, text=text, command=command, height=36,
+                          fg_color=ACCENT if primary else AUX,
+                          text_color=('#FFFFFF', '#111820') if primary else TEXT,
+                          hover_color=('#00665E', '#28A99B') if primary else ('#D6E1E6', '#344B5C'), **kwargs)
+        return b
+
+    def build_ui(self):
+        header = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0)
+        header.grid(row=0, column=0, sticky='ew')
+        header.grid_columnconfigure(0, weight=1)
+        self.label(header, '▲  HAŁDA | Analiza objętości', font=ctk.CTkFont(size=23, weight='bold')).grid(row=0, column=0, padx=22, pady=14, sticky='w')
+        switch = ctk.CTkSwitch(header, text='Ciemny motyw', variable=self.theme, command=self.change_theme,
+                               text_color=TEXT, progress_color=ACCENT)
+        switch.grid(row=0, column=1, padx=16)
+        self.input_controls.append(switch)
+        self.button(header, 'Pomoc', self.help, width=80).grid(row=0, column=2, padx=(0,20))
+        self.stages = self.label(self, '① Dane   →   ② Analiza   →   ③ Obliczenia   →   ④ Eksport', font=ctk.CTkFont(size=15))
+        self.stages.grid(row=1, column=0, pady=12)
+        self.body = ctk.CTkFrame(self, fg_color='transparent')
+        self.body.grid(row=2, column=0, sticky='nsew', padx=14)
+        self.body.grid_rowconfigure(0, weight=1)
+        self.body.grid_columnconfigure(1, weight=1)
+        self.left = ctk.CTkScrollableFrame(self.body, width=260, fg_color=PANEL, label_text='DANE WEJŚCIOWE', label_text_color=TEXT, label_fg_color=PANEL)
+        self.left.grid(row=0, column=0, sticky='nsew', padx=(0,10))
+        self.left.grid_columnconfigure(0, weight=1)
+        self.label(self.left, 'Tryb obliczeń', anchor='w').grid(row=0,column=0,sticky='ew',padx=8,pady=(8,4))
+        mode_menu = ctk.CTkOptionMenu(self.left, variable=self.mode, values=list(MODES.values()), command=lambda _: self.mode_changed(),
+                                     fg_color=AUX, button_color=ACCENT, text_color=TEXT, dynamic_resizing=False)
+        mode_menu.grid(row=1,column=0,sticky='ew',padx=8,pady=(0,14))
+        self.input_controls.append(mode_menu)
+        row = 2
+        for key, title in [('top','Model góry'), ('bottom','Model dołu')]:
+            self.label(self.left, title, font=ctk.CTkFont(weight='bold'), anchor='w').grid(row=row,column=0,sticky='ew',padx=8,pady=(8,4))
+            b = self.button(self.left, 'Otwórz LandXML…', lambda k=key: self.choose_file(k))
+            b.grid(row=row+1,column=0,sticky='ew',padx=8)
+            self.input_controls.append(b)
+            lbl = self.label(self.left, 'Nie wybrano pliku', wraplength=230, anchor='w', justify='left', font=ctk.CTkFont(size=11))
+            lbl.grid(row=row+2,column=0,sticky='ew',padx=8,pady=4)
+            menu = ctk.CTkOptionMenu(self.left, values=['Brak powierzchni'], command=lambda _, k=key: self.surface_changed(k),
+                                     fg_color=AUX, button_color=ACCENT, text_color=TEXT, dynamic_resizing=False)
+            menu.grid(row=row+3,column=0,sticky='ew',padx=8,pady=(0,12))
+            self.input_controls.append(menu)
+            self.surface_menus[key], self.file_labels[key] = menu, lbl
+            row += 4
+        self.level_label = self.label(self.left, 'Rzędna odniesienia [m] (tryb B)', anchor='w')
+        self.level_label.grid(row=10,column=0,sticky='ew',padx=8,pady=(8,4))
+        self.level_entry = ctk.CTkEntry(self.left,textvariable=self.level,fg_color=AUX,text_color=TEXT)
+        self.level_entry.grid(row=11,column=0,sticky='ew',padx=8)
+        self.input_controls.append(self.level_entry)
+        self.analyze_button = self.button(self.left, '▶  Analiza', self.run_analysis, primary=True)
+        self.analyze_button.grid(row=12,column=0,sticky='ew',padx=8,pady=20)
+        self.label(self.left, 'DANE RAPORTU', font=ctk.CTkFont(weight='bold'),anchor='w').grid(row=13,column=0,sticky='ew',padx=8,pady=(10,6))
+        self.report_title = ctk.CTkEntry(self.left, placeholder_text='Tytuł raportu',fg_color=AUX,text_color=TEXT)
+        self.report_title.insert(0,'Analiza objętości hałdy')
+        self.report_title.grid(row=14,column=0,sticky='ew',padx=8,pady=4)
+        self.report_date = ctk.CTkEntry(self.left,fg_color=AUX,text_color=TEXT)
+        self.report_date.insert(0,date.today().isoformat())
+        self.report_date.grid(row=15,column=0,sticky='ew',padx=8,pady=4)
+        self.label(self.left,'Data: RRRR-MM-DD',font=ctk.CTkFont(size=11),anchor='w').grid(row=16,column=0,sticky='ew',padx=8)
+        self.center = ctk.CTkFrame(self.body,fg_color=PANEL)
+        self.center.grid(row=0,column=1,sticky='nsew',padx=(0,10))
+        self.center.grid_columnconfigure(0,weight=1)
+        self.center.grid_rowconfigure(1,weight=1)
+        self.preview_title = self.label(self.center,'RZUT IZOMETRYCZNY | model góry',font=ctk.CTkFont(size=15,weight='bold'))
+        self.preview_title.grid(row=0,column=0,padx=12,pady=14)
+        self.preview = self.label(self.center,'Wczytaj model i wykonaj analizę.\n\nObliczenia korzystają z pełnej siatki TIN.',font=ctk.CTkFont(size=14))
+        self.preview.grid(row=1,column=0,sticky='nsew',padx=6)
+        rot = ctk.CTkFrame(self.center,fg_color='transparent')
+        rot.grid(row=2,column=0,pady=12)
+        self.rot_left = self.button(rot,'↶  −30°',lambda: self.rotate(-30),width=110)
+        self.rot_left.grid(row=0,column=0,padx=7)
+        self.rot_right = self.button(rot,'↷  +30°',lambda: self.rotate(30),width=110)
+        self.rot_right.grid(row=0,column=1,padx=7)
+        self.angle_label = self.label(self.center,'Azymut 45° • bez przewyższenia',font=ctk.CTkFont(size=11))
+        self.angle_label.grid(row=3,column=0,pady=(0,10))
+        self.right = ctk.CTkTabview(self.body,width=350,fg_color=PANEL,segmented_button_fg_color=AUX,
+                                    segmented_button_selected_color=ACCENT, text_color=TEXT)
+        self.right.grid(row=0,column=2,sticky='nsew')
+        analysis_tab = self.right.add('Analiza')
+        result_tab = self.right.add('Wyniki')
+        analysis_tab.grid_columnconfigure(0,weight=1)
+        analysis_tab.grid_rowconfigure(0,weight=1)
+        self.analysis_text = ctk.CTkTextbox(analysis_tab,wrap='word',fg_color=PANEL,text_color=TEXT,font=ctk.CTkFont(size=13))
+        self.analysis_text.grid(row=0,column=0,sticky='nsew')
+        self.set_text(self.analysis_text,'Wybierz tryb, wczytaj dane i naciśnij „Analiza”.\n\nWypełnienie dziur jest dobrowolne. Zmiana checkboxa wymaga ponownej analizy.')
+        self.fill_top_cb = ctk.CTkCheckBox(analysis_tab,text='Wypełnij dziury góry',variable=self.fill_top,command=self.invalidate,text_color=TEXT,fg_color=ACCENT)
+        self.fill_top_cb.grid(row=1,column=0,sticky='w',pady=(10,6),padx=6)
+        self.fill_bottom_cb = ctk.CTkCheckBox(analysis_tab,text='Wypełnij dziury dołu',variable=self.fill_bottom,command=self.invalidate,text_color=TEXT,fg_color=ACCENT)
+        self.fill_bottom_cb.grid(row=2,column=0,sticky='w',pady=6,padx=6)
+        self.accept_cb = ctk.CTkCheckBox(analysis_tab,text='Akceptuję ekstrapolację dołu',variable=self.accept,command=self.accept_changed,text_color=WARNING,fg_color=ACCENT)
+        self.accept_cb.grid(row=3,column=0,sticky='w',pady=6,padx=6)
+        self.switch_c = self.button(analysis_tab,'Przejdź do trybu z obwiednią (C)',self.switch_to_c)
+        self.switch_c.grid(row=4,column=0,sticky='ew',padx=6,pady=(8,12))
+        self.input_controls += [self.fill_top_cb,self.fill_bottom_cb]
+        result_tab.grid_columnconfigure(0,weight=1)
+        result_tab.grid_rowconfigure(0,weight=1)
+        self.results = ctk.CTkScrollableFrame(result_tab,fg_color=PANEL)
+        self.results.grid(row=0,column=0,sticky='nsew')
+        self.results.grid_columnconfigure(0,weight=1)
+        self.result_placeholder = self.label(self.results,'Brak aktualnych wyników.\nWykonaj analizę i obliczenia.',wraplength=300)
+        self.result_placeholder.grid(row=0,column=0,pady=30)
+        bottom = ctk.CTkFrame(self,fg_color=PANEL,corner_radius=0)
+        bottom.grid(row=3,column=0,sticky='ew',pady=(12,0))
+        bottom.grid_columnconfigure(0,weight=1)
+        self.status = self.label(bottom,'Gotowy',anchor='w',font=ctk.CTkFont(size=12))
+        self.status.grid(row=0,column=0,padx=16,pady=(10,3),sticky='ew')
+        self.progress = ctk.CTkProgressBar(bottom,progress_color=ACCENT,height=5)
+        self.progress.grid(row=1,column=0,sticky='ew',padx=16,pady=(0,12))
+        self.progress.set(0)
+        self.calc_button = self.button(bottom,'Oblicz',self.run_calculation,primary=True,width=120)
+        self.calc_button.grid(row=0,column=1,rowspan=2,padx=6,pady=12)
+        self.pdf_button = self.button(bottom,'Eksport PDF',self.save_pdf,width=130)
+        self.pdf_button.grid(row=0,column=2,rowspan=2,padx=6)
+        self.xml_button = self.button(bottom,'Zapisz LandXML',self.save_xml,width=140)
+        self.xml_button.grid(row=0,column=3,rowspan=2,padx=(6,16))
+
+    def set_text(self, widget, text):
+        widget.configure(state='normal')
+        widget.delete('1.0','end')
+        widget.insert('1.0',text)
+        widget.configure(state='disabled')
+
+    def mode_key(self):
+        return next(key for key,value in MODES.items() if value == self.mode.get())
+
+    def invalidate(self):
+        self.workflow.invalidate()
+        self.accept.set(False)
+        self.set_text(self.analysis_text,'Dane lub ustawienia zmienione. Wykonaj ponowną analizę.\n\nWypełnienie dziur tworzy geometrię szacunkową. Bez wypełnienia obszary dziur zostaną pominięte.')
+        for child in self.results.winfo_children():
+            child.destroy()
+        self.label(self.results,'Brak aktualnych wyników. Wymagana analiza.',wraplength=300).grid(row=0,column=0,pady=20)
+        self.status.configure(text='Wymagana analiza po zmianie danych')
+        self.refresh()
+
+    def mode_changed(self):
+        self.invalidate()
+
+    def surface_changed(self, key):
+        self.mesh_cache.pop(key,None)
+        if key == 'top':
+            self.clear_preview()
+        self.invalidate()
+
+    def accept_changed(self):
+        self.workflow.result = None
+        for child in self.results.winfo_children():
+            child.destroy()
+        self.label(self.results,'Decyzja zmieniona. Uruchom obliczenia.',wraplength=300).grid(row=0,column=0,pady=20)
+        self.refresh()
+
+    def refresh(self):
+        available = not self.busy
+        for control in self.input_controls:
+            control.configure(state='normal' if available else 'disabled')
+        self.level_entry.configure(state='normal' if available and self.mode_key() == 'B' else 'disabled')
+        self.fill_bottom_cb.configure(state='normal' if available and self.mode_key() == 'A' else 'disabled')
+        for key, menu in self.surface_menus.items():
+            menu.configure(state='normal' if available and key in self.catalogs else 'disabled')
+        a = self.workflow.analysis
+        ready = self.workflow.ready and available
+        self.analyze_button.configure(state='normal' if available and self.paths['top'] and (self.mode_key() != 'A' or self.paths['bottom']) else 'disabled')
+        self.accept_cb.configure(state='normal' if ready and a.extrapolation_area else 'disabled')
+        can_calc = ready and (not a.extrapolation_area or self.accept.get())
+        self.calc_button.configure(state='normal' if can_calc else 'disabled')
+        self.pdf_button.configure(state='normal' if available and self.workflow.result else 'disabled')
+        self.xml_button.configure(state='normal' if available and a and a.exports else 'disabled')
+        self.switch_c.configure(state='normal' if available and self.mode_key() == 'A' and a and (not a.can_calculate or a.extrapolation_area) else 'disabled')
+        for b in (self.rot_left,self.rot_right):
+            b.configure(state='normal' if available and self.preview_mesh else 'disabled')
+        step = 'Dane' if not a else 'Analiza'
+        if self.workflow.result:
+            step = 'Eksport'
+        self.stages.configure(text=f'Dane  →  Analiza  →  Obliczenia  →  Eksport     |     {step}')
+
+    def start_job(self, text, function, done):
+        if self.busy:
+            return
+        self.busy = True
+        self.status.configure(text=text)
+        self.progress.configure(mode='indeterminate')
+        self.progress.start()
+        self.refresh()
+        def work():
+            try:
+                value = function()
+                self.queue.put(('done',done,value))
+            except Exception as exc:
+                logging.exception(text)
+                self.queue.put(('error',exc,None))
+        self.pool.submit(work)
+
+    def progress_callback(self, value, text):
+        self.queue.put(('progress',value,text))
+
+    def drain(self):
+        try:
+            while True:
+                kind, first, second = self.queue.get_nowait()
+                if kind == 'progress':
+                    self.progress.stop()
+                    self.progress.configure(mode='determinate')
+                    self.progress.set(first)
+                    self.status.configure(text=second)
+                else:
+                    self.busy = False
+                    self.progress.stop()
+                    self.progress.configure(mode='determinate')
+                    if kind == 'done':
+                        self.progress.set(1)
+                        first(second)
+                    else:
+                        self.progress.set(0)
+                        self.status.configure(text='Błąd operacji - sprawdź komunikat')
+                        messagebox.showerror('Nie można wykonać operacji',str(first),parent=self)
+                    self.refresh()
+        except Empty:
+            pass
+        self.after(80,self.drain)
+
+    def choose_file(self, key):
+        path = filedialog.askopenfilename(parent=self,title='Wybierz model ' + ('góry' if key == 'top' else 'dołu'),filetypes=[('LandXML','*.xml *.landxml'),('Wszystkie pliki','*.*')])
+        if not path:
+            return
+        def done(data):
+            surfaces, unit, crs = data
+            self.paths[key] = path
+            self.catalogs[key] = surfaces
+            names = [f'{s.index+1}. {s.name} ({s.faces:,} tr.)' for s in surfaces]
+            self.surface_menus[key].configure(values=names)
+            self.surface_menus[key].set(names[0])
+            self.file_labels[key].configure(text=f'{Path(path).name}\n{unit or "jednostki nieznane"} | {crs or "układ nieustalony"}')
+            self.mesh_cache.pop(key,None)
+            if key == 'top':
+                self.clear_preview()
+            self.invalidate()
+        self.start_job('Odczyt listy powierzchni…',lambda: landxml.metadata(path),done)
+
+    def selected_index(self, key):
+        return int(self.surface_menus[key].get().split('.',1)[0]) - 1
+
+    def run_analysis(self):
+        try:
+            options = Options(self.mode_key(),float(self.level.get().replace(',','.')) if self.mode_key() == 'B' else 0,
+                              self.fill_top.get(),self.fill_bottom.get())
+        except ValueError:
+            messagebox.showerror('Nieprawidłowa rzędna','Wpisz poprawną wysokość w metrach.',parent=self)
+            return
+        self.invalidate()
+        revision = self.workflow.revision
+        selections = {k:(p,self.selected_index(k)) for k,p in self.paths.items() if p and (k=='top' or options.mode=='A')}
+        cache = dict(self.mesh_cache)
+        dark = self.theme.get()
+        angle = self.angle
+        def work():
+            meshes = {}
+            for key, selection in selections.items():
+                signature = (*selection,Path(selection[0]).stat().st_mtime_ns,Path(selection[0]).stat().st_size)
+                if key in cache and cache[key][0] == signature:
+                    mesh = cache[key][1]
+                else:
+                    mesh = landxml.load(*selection,progress=self.progress_callback)
+                meshes[key] = mesh
+                cache[key] = (signature,mesh)
+            a = analyze(meshes['top'],meshes.get('bottom'),options,self.progress_callback)
+            self.progress_callback(.98,'Rysowanie rzutu izometrycznego')
+            image = render(a.top,angle,dark)
+            return a,image,cache
+        def done(data):
+            a,image,cache = data
+            if not self.workflow.set_analysis(a,revision):
+                return
+            self.mesh_cache = cache
+            self.preview_mesh = a.top
+            self.set_preview(image)
+            lines = ['ANALIZA GOTOWA',f'Tryb: {MODES[options.mode]}','']
+            for label,mesh in [('GÓRA',a.top),('DÓŁ / ODNIESIENIE',a.bottom)]:
+                if mesh:
+                    s = mesh.stats
+                    lines += [f'{label}: {mesh.name}',f'Punkty: {s["points"]:,} | Trójkąty: {s["triangles"]:,}',
+                              f'Pole XY: {s["area2d"]:.2f} m²','']
+            lines += [f'Wspólne pole: {a.overlap_area:.2f} m²',
+                      f'Ekstrapolacja: {a.extrapolation_area:.2f} m² ({a.extrapolation_area/a.top.footprint.area*100:.2f}%)','',*a.messages,
+                      '', 'Brak ostrzeżeń nie stanowi potwierdzenia dokładności pomiaru ani poprawności układu wysokościowego.']
+            self.set_text(self.analysis_text,'\n'.join(lines))
+            self.right.set('Analiza')
+            self.status.configure(text='Analiza gotowa. Sprawdź komunikaty i podejmij wymagane decyzje.')
+        self.start_job('Analiza modeli…',work,done)
+
+    def run_calculation(self):
+        if not self.workflow.ready:
+            return
+        a, accepted = self.workflow.analysis,self.accept.get()
+        def done(result):
+            self.workflow.result = result
+            self.show_results(result)
+            self.right.set('Wyniki')
+            self.status.configure(text='Obliczenia zakończone. Dostępny eksport raportu i utworzonych powierzchni.')
+        self.start_job('Obliczanie objętości…',lambda: calculate(a,accepted,self.progress_callback),done)
+
+    def show_results(self, result):
+        for widget in self.results.winfo_children():
+            widget.destroy()
+        row = 0
+        for label,value,unit in result.rows():
+            frame = ctk.CTkFrame(self.results,fg_color=AUX if row < 3 else 'transparent')
+            frame.grid(row=row,column=0,sticky='ew',pady=3,padx=2)
+            self.label(frame,label,anchor='w',font=ctk.CTkFont(size=12)).pack(anchor='w',padx=10,pady=(7,0))
+            self.label(frame,f'{value:,.2f}'.replace(',',' ').replace('.',',')+f' {unit}',
+                       font=ctk.CTkFont(size=23 if row < 3 else 16,weight='bold')).pack(anchor='e',padx=10,pady=(0,7))
+            row += 1
+        if result.modified_top:
+            self.label(self.results,'⚠ Pola i rzędne góry po wypełnieniu dziur.',wraplength=300,justify='left').grid(row=row,column=0,pady=10,sticky='w')
+            row += 1
+        for msg in result.messages:
+            self.label(self.results,msg,wraplength=300,justify='left',anchor='w').grid(row=row,column=0,padx=8,pady=7,sticky='ew')
+            row += 1
+
+    def clear_preview(self):
+        self.preview_mesh = None
+        self.preview_data = None
+        self.preview.configure(image=None,text='Wykonaj analizę wybranej powierzchni góry.')
+
+    def set_preview(self, data):
+        self.preview_data = data
+        self.fit_preview()
+        self.angle_label.configure(text=f'Azymut {self.angle % 360}° • bez przewyższenia')
+        self.status.configure(text='Widok gotowy. Obliczenia korzystają z pełnej siatki TIN.')
+
+    def fit_preview(self):
+        if self.preview_data:
+            img = Image.open(BytesIO(self.preview_data))
+            width = max(120,self.center.winfo_width()-20)
+            height = max(100,self.center.winfo_height()-140)
+            scale = min(width/img.width,height/img.height)
+            size = (max(1,int(img.width*scale)),max(1,int(img.height*scale)))
+            self.ctk_image = ctk.CTkImage(light_image=img,dark_image=img,size=size)
+            self.preview.configure(image=self.ctk_image,text='')
+
+    def rotate(self, delta):
+        if not self.preview_mesh or self.busy:
+            return
+        self.angle = (self.angle + delta) % 360
+        mesh,angle,dark = self.preview_mesh,self.angle,self.theme.get()
+        self.start_job('Rysowanie widoku…',lambda: render(mesh,angle,dark),self.set_preview)
+
+    def change_theme(self):
+        ctk.set_appearance_mode('Dark' if self.theme.get() else 'Light')
+        if self.preview_mesh:
+            self.rotate(0)
+
+    def on_resize(self, event):
+        if event.widget != self:
+            return
+        narrow = self.winfo_width() < 1250
+        if self.narrow != narrow:
+            self.narrow = narrow
+            self.right.grid_forget()
+            if narrow:
+                self.right.grid(row=1,column=0,columnspan=2,sticky='nsew',pady=(8,0))
+                self.body.grid_rowconfigure(1,weight=1,minsize=220)
+                self.body.grid_rowconfigure(0,weight=2,minsize=240)
+                self.body.grid_columnconfigure(2,weight=0,minsize=0)
+            else:
+                self.right.grid(row=0,column=2,sticky='nsew')
+                self.body.grid_rowconfigure(1,weight=0,minsize=0)
+                self.body.grid_rowconfigure(0,weight=1,minsize=0)
+                self.body.grid_columnconfigure(2,weight=0,minsize=350)
+        if hasattr(self,'resize_after'):
+            self.after_cancel(self.resize_after)
+        self.resize_after = self.after(150,self.fit_preview)
+
+    def switch_to_c(self):
+        self.mode.set(MODES['C'])
+        self.invalidate()
+
+    def save_xml(self):
+        if not self.workflow.analysis or not self.workflow.analysis.exports:
+            return
+        exports = self.workflow.analysis.exports
+        dialog = ctk.CTkToplevel(self)
+        dialog.title('Wybierz powierzchnię do LandXML')
+        dialog.geometry('480x180')
+        dialog.transient(self)
+        dialog.grab_set()
+        self.label(dialog,'Eksport powierzchni utworzonej lub zmodyfikowanej').pack(pady=15)
+        menu = ctk.CTkOptionMenu(dialog,values=list(exports),width=400)
+        menu.pack(pady=8)
+        def save():
+            key = menu.get()
+            if 'ekstrapolacją' in key and not self.accept.get():
+                messagebox.showwarning('Wymagana decyzja','Najpierw zaakceptuj ekstrapolację w zakładce Analiza.',parent=dialog)
+                return
+            path = filedialog.asksaveasfilename(parent=dialog,title='Zapisz LandXML',defaultextension='.xml',filetypes=[('LandXML','*.xml')])
+            if path:
+                mesh = exports[key]
+                dialog.destroy()
+                self.start_job('Zapis LandXML…',lambda: landxml.save(path,[mesh]),lambda _: self.export_done(path))
+        self.button(dialog,'Wybierz plik i zapisz',save,primary=True).pack(pady=12)
+
+    def save_pdf(self):
+        r = self.workflow.result
+        if r is None:
+            return
+        title,when = self.report_title.get(),self.report_date.get()
+        try:
+            date.fromisoformat(when)
+        except ValueError:
+            messagebox.showerror('Data raportu','Wymagany format daty RRRR-MM-DD.',parent=self)
+            return
+        path = filedialog.asksaveasfilename(parent=self,title='Zapisz raport PDF',defaultextension='.pdf',filetypes=[('PDF','*.pdf')])
+        if not path:
+            return
+        mesh,angle = self.workflow.analysis.top,self.angle
+        def work():
+            preview = render(mesh,angle,False)
+            export_pdf(path,title,when,r,preview,angle)
+        self.start_job('Generowanie raportu PDF…',work,lambda _: self.export_done(path))
+
+    def export_done(self,path):
+        self.status.configure(text=f'Zapisano: {path}')
+        self.stages.configure(text='Dane  →  Analiza  →  Obliczenia  →  Eksport     |     Zapisano')
+
+    def help(self):
+        messagebox.showinfo('Pomoc | HAŁDA',
+            '1. Wybierz tryb i powierzchnie LandXML TIN.\n2. Naciśnij Analiza i przeczytaj komunikaty.\n'
+            '3. Opcjonalnie zaznacz wypełnienie dziur i wykonaj analizę ponownie.\n'
+            '4. Jeżeli brakuje pokrycia zewnętrznego dołu, zaakceptuj ekstrapolację.\n5. Oblicz i eksportuj wyniki.\n\n'
+            'Bilans = powyżej minus poniżej. Bez wypełnienia dziur wynik pomija ich obszary. '
+            'Wypełnienie, obwiednia i ekstrapolacja tworzą modele szacunkowe. Nie ma transformacji układów ani przeliczenia jednostek. '
+            'Sprawdź metry i zgodność układu wysokościowego.\n\n'
+            'Obwiednia: triangulacja ograniczona rzeczywistym obrysem, wysokości z jego punktów. '
+            'Ekstrapolacja: wysokości najbliższych odcinków brzegu, bez przedłużania nachylenia. '
+            'Dziury: triangulacja ich obwodów. Przerwy otwarte do zewnętrza nie są wykrywane jako dziury.\n\n'
+            'Podgląd może być próbkowany do 20 000 trójkątów. Pełna siatka zawsze służy obliczeniom.\n'
+            'Dokumentacja metod, ograniczeń i walidacji znajduje się w README.md oraz docs/ARCHITEKTURA.md.',parent=self)
+
+    def close(self):
+        if self.busy and not messagebox.askyesno('Operacja w toku','Trwa operacja. Zamknąć okno? Proces zakończy się po zakończeniu bieżącego zadania.',parent=self):
+            return
+        self.pool.shutdown(wait=False,cancel_futures=True)
+        self.destroy()
+
+
+def main():
+    log_dir = Path(tempfile.gettempdir()) / 'SaiyanPile'
+    log_dir.mkdir(exist_ok=True)
+    logging.basicConfig(filename=log_dir/'application.log',level=logging.INFO,encoding='utf-8',
+                        format='%(asctime)s %(levelname)s %(message)s')
+    app = App()
+    app.mainloop()

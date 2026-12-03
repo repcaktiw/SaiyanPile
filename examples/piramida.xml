@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" version="1.2" date="2026-12-03" time="20:10:30" language="Polish" readOnly="false">
+<Units><Metric areaUnit="squareMeter" linearUnit="meter" volumeUnit="cubicMeter" temperatureUnit="celsius" pressureUnit="milliBars" angularUnit="decimal degrees" directionUnit="decimal degrees"/></Units>
+<CoordinateSystem name="EPSG:2180" epsgCode="2180"/>
+<Surfaces>
+<Surface name="Piramida - 1333.333333 m3" desc=""><Definition surfType="TIN"><Pnts>
+<P id="1">0 0 0</P>
+<P id="2">0 20 0</P>
+<P id="3">20 20 0</P>
+<P id="4">20 0 0</P>
+<P id="5">10 10 10</P>
+</Pnts><Faces>
+<F>1 2 5</F>
+<F>2 3 5</F>
+<F>3 4 5</F>
+<F>4 1 5</F>
+</Faces></Definition></Surface>
+<Surface name="Poziom zero" desc=""><Definition surfType="TIN"><Pnts>
+<P id="1">0 0 0</P>
+<P id="2">0 20 0</P>
+<P id="3">20 20 0</P>
+<P id="4">20 0 0</P>
+</Pnts><Faces>
+<F>1 2 3</F>
+<F>1 3 4</F>
+</Faces></Definition></Surface>
+</Surfaces></LandXML>
