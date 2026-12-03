@@ -1,0 +1,32 @@
+.venv*/
+__pycache__/
+.pytest_cache/
+build/
+dist/
+tmp/
+output/
+*.log
+_INFO/
+
+# Lokalne ustawienia edytorów i pliki systemowe
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Lokalne konfiguracje i sekrety
+.env
+.env.*
+!.env.example
+.aws/
+*.pem
+*.key
+
+# Pozostałe artefakty narzędzi Pythona
+*.egg-info/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
