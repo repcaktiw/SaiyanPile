@@ -1,4 +1,9 @@
-"""Static Agg rendering. Display sampling never touches the computational mesh."""
+"""Full-TIN orthographic rendering; no triangle sampling or retriangulation.
+
+Project vertices once with NumPy and paint original faces back to front in Agg.
+Using a 2D collection avoids mplot3d's per-face 3D projection overhead. Depth
+sorting is the same painter approach as Poly3DCollection, not a z-buffer.
+"""
 from io import BytesIO
 import threading
 import numpy as np
@@ -7,54 +12,64 @@ matplotlib.use("Agg")
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.colors import Normalize
-from matplotlib.ticker import FormatStrFormatter
+from matplotlib.ticker import FuncFormatter
 from matplotlib import colormaps
-from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+from matplotlib.collections import PolyCollection
 
 RENDER_LOCK = threading.Lock()
-MAX_PREVIEW_FACES = 20000
+ISOMETRIC_ELEVATION = np.degrees(np.arctan(1 / np.sqrt(2)))
+WIRE_FRAME_FACE_LIMIT = 8000  # affects edge strokes only, never face coverage
 
 
-def render(mesh, angle=45, dark=False):
+def project(points, angle):
+    """Rigid orthographic projection: screen X/Y and depth towards the viewer."""
+    azimuth = np.radians(angle % 360)
+    elevation = np.radians(ISOMETRIC_ELEVATION)
+    sa, ca = np.sin(azimuth), np.cos(azimuth)
+    se, ce = np.sin(elevation), np.cos(elevation)
+    basis = np.array([[-sa, ca, 0], [-se*ca, -se*sa, ce], [ce*ca, ce*sa, se]])
+    # Local origin preserves precision with Polish projected coordinates.
+    return (points - points[0]) @ basis.T
+
+
+def render(mesh, angle=45, dark=False, *, report=False, height=5.2):
     with RENDER_LOCK:
         bg = "#111820" if dark else "#FFFFFF"
         fg = "#EDF3F5" if dark else "#172832"
-        fig = Figure(figsize=(8, 5.2), dpi=140, facecolor=bg)
+        fig = Figure(figsize=(8, height), dpi=180 if report else 140, facecolor=bg)
         FigureCanvasAgg(fig)
-        ax = fig.add_subplot(111, projection="3d", computed_zorder=False)
+        ax = fig.add_subplot(111)
         ax.set_facecolor(bg)
         count = len(mesh.faces)
-        indices = np.linspace(0, count - 1, min(count, MAX_PREVIEW_FACES), dtype=int)
-        triangles = mesh.points[mesh.faces[indices]].copy()
-        origin = mesh.points[:, :2].min(axis=0)
-        triangles[:, :, :2] -= origin
+        projected = project(mesh.points, angle)
+        order = np.argsort(projected[mesh.faces, 2].mean(axis=1), kind='stable')
         zmin,zmax = mesh.stats['zmin'],mesh.stats['zmax']
         flat = zmax == zmin
         norm = Normalize(zmin-.5,zmax+.5) if flat else Normalize(zmin,zmax)
-        colors = colormaps['viridis'](norm(triangles[:, :, 2].mean(axis=1)))
-        coll = Poly3DCollection(triangles, facecolors=colors,
-                                edgecolors=(.1,.2,.2,.20) if len(indices) < 8000 else 'none', linewidths=.18)
-        ax.add_collection3d(coll)
-        span = np.ptp(mesh.points, axis=0)
-        ax.set_xlim(0, max(span[0], .01))
-        ax.set_ylim(0, max(span[1], .01))
-        zrange = max(span[2], max(span[:2]) * .02, .01)
-        zmid = (mesh.stats['zmin'] + mesh.stats['zmax']) / 2
-        ax.set_zlim(zmid-zrange/2, zmid+zrange/2)
-        ax.set_box_aspect((max(span[0], .01), max(span[1], .01), zrange))
-        ax.set_proj_type('ortho')
-        ax.view_init(elev=35.264, azim=angle)
+        heights = mesh.points[mesh.faces, 2].mean(axis=1)
+        colors = colormaps['viridis'](norm(heights[order]))
+        coll = PolyCollection(projected[mesh.faces[order], :2], facecolors=colors,
+                              edgecolors=(.1,.2,.2,.20) if not report and count < WIRE_FRAME_FACE_LIMIT else 'none',
+                              linewidths=.18, antialiaseds=False)
+        ax.add_collection(coll)
+        # Ignore unused points when fitting the model in the image. Real holes,
+        # disconnected components and concavities remain absent from the faces.
+        used = projected[np.unique(mesh.faces), :2]
+        low, high = used.min(axis=0), used.max(axis=0)
+        margin = np.maximum(high - low, .01) * .04
+        ax.set_xlim(low[0]-margin[0], high[0]+margin[0])
+        ax.set_ylim(low[1]-margin[1], high[1]+margin[1])
+        ax.set_aspect('equal', adjustable='box')
         ax.set_axis_off()
         scalar = matplotlib.cm.ScalarMappable(norm=norm, cmap='viridis')
         colorbar = fig.colorbar(scalar, ax=ax, shrink=.65, pad=.02, fraction=.035)
-        colorbar.set_label('Rzędna [m]', color=fg, fontsize=10)
+        colorbar.set_label('Rzędna [m]', color=fg, fontsize=12 if report else 10)
         colorbar.set_ticks([zmin] if flat else np.linspace(zmin,zmax,6))
-        colorbar.ax.yaxis.set_major_formatter(FormatStrFormatter('%.2f'))
-        colorbar.ax.tick_params(colors=fg, labelsize=9)
-        if count > MAX_PREVIEW_FACES:
-            fig.text(.05,.04, f'Podgląd: {len(indices):,} z {count:,} trójkątów. Obliczenia: pełna siatka.', color=fg, fontsize=8)
+        colorbar.ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f'{value:,.2f}'.replace(',', ' ').replace('.', ',')))
+        colorbar.ax.tick_params(colors=fg, labelsize=11 if report else 9)
         fig.subplots_adjust(left=0, right=.88, top=1, bottom=.08)
         buffer = BytesIO()
-        fig.savefig(buffer, format='png', facecolor=bg)
+        fig.savefig(buffer, format='png', facecolor=bg,
+                    **({'bbox_inches': 'tight', 'pad_inches': .04} if report else {}))
         fig.clear()
         return buffer.getvalue()

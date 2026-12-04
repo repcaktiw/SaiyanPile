@@ -202,11 +202,11 @@ def test_unknown_crs_not_guessed_from_numbers(tmp_path):
     assert metadata(path)[2] is None
 
 
-@pytest.mark.parametrize('description',[
-    'urn:ogc:def:crs:EPSG::2180',
-    'PROJCS[&quot;Poland&quot;,AUTHORITY[&quot;EPSG&quot;,&quot;2180&quot;]]',
-    'PROJCRS[&quot;Poland&quot;,ID[&quot;EPSG&quot;,2180]]'])
-def test_explicit_crs_urn_and_wkt(tmp_path,description):
+@pytest.mark.parametrize('format',['URN','WKT1_GDAL','WKT2_2019'])
+def test_explicit_crs_urn_and_wkt(tmp_path,format):
+    from pyproj import CRS
+    from xml.sax.saxutils import escape
+    description='urn:ogc:def:crs:EPSG::2180' if format=='URN' else escape(CRS.from_epsg(2180).to_wkt(format),{'"':'&quot;'})
     path = tmp_path/'crs.xml'
     save(path,[square()])
     text = path.read_text(encoding='utf-8')

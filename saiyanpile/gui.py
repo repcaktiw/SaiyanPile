@@ -16,6 +16,8 @@ from .model import GeometryError
 from .report import export_pdf
 from .view import render
 from .workflow import Workflow
+from .crs import SUPPORTED, with_interpretation
+from .branding import asset_path,prepare_windows_identity,set_window_icon
 
 BG = ('#F2F5F7', '#111820')
 PANEL = ('#FFFFFF', '#1B2732')
@@ -29,7 +31,9 @@ ERROR = ('#B23A35', '#F07B73')
 
 class App(ctk.CTk):
     def __init__(self):
+        self.windows_identity_set=prepare_windows_identity()
         super().__init__()
+        set_window_icon(self,default=True)
         ctk.set_appearance_mode('Dark')
         self.title(f'HAŁDA | SaiyanPile {__version__}')
         self.geometry('1500x900')
@@ -56,6 +60,8 @@ class App(ctk.CTk):
         self.fill_bottom = tk.BooleanVar(value=False)
         self.accept = tk.BooleanVar(value=False)
         self.theme = tk.BooleanVar(value=True)
+        self.user_crs = {key:tk.StringVar(value='Nie wskazano') for key in ('top','bottom')}
+        self.axis_choice = {key:tk.StringVar(value='Z pliku / standard LandXML') for key in ('top','bottom')}
         self.build_ui()
         self.level.trace_add('write', lambda *_: self.invalidate())
         self.bind('<Configure>', self.on_resize)
@@ -77,7 +83,9 @@ class App(ctk.CTk):
         header = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0)
         header.grid(row=0, column=0, sticky='ew')
         header.grid_columnconfigure(0, weight=1)
-        self.label(header, '▲  HAŁDA | Analiza objętości', font=ctk.CTkFont(size=23, weight='bold')).grid(row=0, column=0, padx=22, pady=14, sticky='w')
+        with Image.open(asset_path('app.png')) as logo:
+            self.logo_image=ctk.CTkImage(light_image=logo.copy(),dark_image=logo.copy(),size=(44,44))
+        self.label(header, '  HAŁDA | Analiza objętości',image=self.logo_image,compound='left',font=ctk.CTkFont(size=23, weight='bold')).grid(row=0, column=0, padx=22, pady=10, sticky='w')
         switch = ctk.CTkSwitch(header, text='Ciemny motyw', variable=self.theme, command=self.change_theme,
                                text_color=TEXT, progress_color=ACCENT)
         switch.grid(row=0, column=1, padx=16)
@@ -119,13 +127,16 @@ class App(ctk.CTk):
         self.analyze_button = self.button(self.left, '▶  Analiza', self.run_analysis, primary=True)
         self.analyze_button.grid(row=12,column=0,sticky='ew',padx=8,pady=20)
         self.label(self.left, 'DANE RAPORTU', font=ctk.CTkFont(weight='bold'),anchor='w').grid(row=13,column=0,sticky='ew',padx=8,pady=(10,6))
-        self.report_title = ctk.CTkEntry(self.left, placeholder_text='Tytuł raportu',fg_color=AUX,text_color=TEXT)
-        self.report_title.insert(0,'Analiza objętości hałdy')
+        self.report_title = ctk.CTkEntry(self.left, placeholder_text='Nazwa obiektu / hałdy',fg_color=AUX,text_color=TEXT)
         self.report_title.grid(row=14,column=0,sticky='ew',padx=8,pady=4)
         self.report_date = ctk.CTkEntry(self.left,fg_color=AUX,text_color=TEXT)
         self.report_date.insert(0,date.today().isoformat())
         self.report_date.grid(row=15,column=0,sticky='ew',padx=8,pady=4)
         self.label(self.left,'Data: RRRR-MM-DD',font=ctk.CTkFont(size=11),anchor='w').grid(row=16,column=0,sticky='ew',padx=8)
+        self.report_location = ctk.CTkEntry(self.left,placeholder_text='Lokalizacja (opcjonalnie)',fg_color=AUX,text_color=TEXT)
+        self.report_location.grid(row=17,column=0,sticky='ew',padx=8,pady=4)
+        self.report_contractor = ctk.CTkEntry(self.left,placeholder_text='Wykonawca (opcjonalnie)',fg_color=AUX,text_color=TEXT)
+        self.report_contractor.grid(row=18,column=0,sticky='ew',padx=8,pady=4)
         self.center = ctk.CTkFrame(self.body,fg_color=PANEL)
         self.center.grid(row=0,column=1,sticky='nsew',padx=(0,10))
         self.center.grid_columnconfigure(0,weight=1)
@@ -147,6 +158,27 @@ class App(ctk.CTk):
         self.right.grid(row=0,column=2,sticky='nsew')
         analysis_tab = self.right.add('Analiza')
         result_tab = self.right.add('Wyniki')
+        spatial_tab = self.right.add('Układy i osie')
+        spatial_tab.grid_columnconfigure(0,weight=1)
+        spatial_tab.grid_rowconfigure(0,weight=1)
+        spatial_controls=ctk.CTkScrollableFrame(spatial_tab,fg_color=PANEL)
+        spatial_controls.grid(row=0,column=0,sticky='nsew')
+        spatial_controls.grid_columnconfigure(0,weight=1)
+        for i,(key,title) in enumerate([('top','Góra'),('bottom','Dół')]):
+            row=i*5
+            self.label(spatial_controls,title+' — deklaracja użytkownika',anchor='w').grid(row=row,column=0,sticky='ew',pady=(10,4))
+            menu=ctk.CTkOptionMenu(spatial_controls,variable=self.user_crs[key],values=['Nie wskazano',*SUPPORTED],
+                                  command=lambda _,k=key:self.spatial_changed(k),fg_color=AUX,button_color=ACCENT,text_color=TEXT)
+            menu.grid(row=row+1,column=0,sticky='ew',pady=4)
+            self.input_controls.append(menu)
+            self.label(spatial_controls,'Kolejność zapisu punktów wejściowych',anchor='w').grid(row=row+2,column=0,sticky='ew',pady=4)
+            menu=ctk.CTkOptionMenu(spatial_controls,variable=self.axis_choice[key],
+                                  values=['Z pliku / standard LandXML','N E H','E N H'],
+                                  command=lambda _,k=key:self.spatial_changed(k,axes=True),fg_color=AUX,button_color=ACCENT,text_color=TEXT)
+            menu.grid(row=row+3,column=0,sticky='ew',pady=4)
+            self.input_controls.append(menu)
+            self.label(spatial_controls,'\n'.join(SUPPORTED.values()),wraplength=300,justify='left',anchor='w',font=ctk.CTkFont(size=11)).grid(row=row+4,column=0,sticky='ew',pady=4)
+        self.label(spatial_controls,'Ręczne wskazanie CRS jest deklaracją, nie potwierdzeniem. Nie transformuje XY ani wysokości.\n\nZmiana osi przestawia E/N w modelu. Każda zmiana wyboru wymaga ponownej analizy geometrii i pokrycia. Wyniki diagnostyki obu modeli są w zakładce Analiza.',wraplength=300,justify='left',anchor='w').grid(row=10,column=0,sticky='ew',pady=12)
         analysis_tab.grid_columnconfigure(0,weight=1)
         analysis_tab.grid_rowconfigure(0,weight=1)
         self.analysis_text = ctk.CTkTextbox(analysis_tab,wrap='word',fg_color=PANEL,text_color=TEXT,font=ctk.CTkFont(size=13))
@@ -206,10 +238,19 @@ class App(ctk.CTk):
         self.invalidate()
 
     def surface_changed(self, key):
+        info=self.catalogs[key][self.selected_index(key)]
+        self.user_crs[key].set(info.user_crs or 'Nie wskazano')
+        self.axis_choice[key].set('Z pliku / standard LandXML')
         self.mesh_cache.pop(key,None)
         if key == 'top':
             self.clear_preview()
         self.invalidate()
+
+    def spatial_changed(self,key,axes=False):
+        if axes:
+            self.clear_preview()
+        self.invalidate()
+        self.status.configure(text=('Zmiana interpretacji osi przestawia E/N. Wymagana ponowna analiza geometrii i pokrycia.' if axes else 'Zmieniono deklarację użytkownika CRS. Wymagana ponowna analiza; współrzędne pozostają bez zmian.'))
 
     def accept_changed(self):
         self.workflow.result = None
@@ -298,7 +339,9 @@ class App(ctk.CTk):
             names = [f'{s.index+1}. {s.name} ({s.faces:,} tr.)' for s in surfaces]
             self.surface_menus[key].configure(values=names)
             self.surface_menus[key].set(names[0])
-            self.file_labels[key].configure(text=f'{Path(path).name}\n{unit or "jednostki nieznane"} | {crs or "układ nieustalony"}')
+            self.user_crs[key].set(surfaces[0].user_crs or 'Nie wskazano')
+            self.axis_choice[key].set('Z pliku / standard LandXML')
+            self.file_labels[key].configure(text=f'{Path(path).name}\n{unit or "jednostki nieznane"} | deklaracja: {crs or "brak jednoznacznej"}')
             self.mesh_cache.pop(key,None)
             if key == 'top':
                 self.clear_preview()
@@ -321,6 +364,8 @@ class App(ctk.CTk):
         cache = dict(self.mesh_cache)
         dark = self.theme.get()
         angle = self.angle
+        spatial_choices={key:(None if self.user_crs[key].get()=='Nie wskazano' else self.user_crs[key].get(),
+                              {'N E H':'NE','E N H':'EN'}.get(self.axis_choice[key].get())) for key in selections}
         def work():
             meshes = {}
             for key, selection in selections.items():
@@ -329,8 +374,8 @@ class App(ctk.CTk):
                     mesh = cache[key][1]
                 else:
                     mesh = landxml.load(*selection,progress=self.progress_callback)
-                meshes[key] = mesh
                 cache[key] = (signature,mesh)
+                meshes[key] = with_interpretation(mesh,*spatial_choices[key])
             a = analyze(meshes['top'],meshes.get('bottom'),options,self.progress_callback)
             self.progress_callback(.98,'Rysowanie rzutu izometrycznego')
             image = render(a.top,angle,dark)
@@ -348,6 +393,9 @@ class App(ctk.CTk):
                     s = mesh.stats
                     lines += [f'{label}: {mesh.name}',f'Punkty: {s["points"]:,} | Trójkąty: {s["triangles"]:,}',
                               f'Pole XY: {s["area2d"]:.2f} m²','']
+            for key,label in [('top','GÓRA — UKŁAD I OSIE'),('bottom','DÓŁ — UKŁAD I OSIE')]:
+                if key in a.spatial:
+                    lines += [label,*a.spatial[key].lines(),'']
             lines += [f'Wspólne pole: {a.overlap_area:.2f} m²',
                       f'Ekstrapolacja: {a.extrapolation_area:.2f} m² ({a.extrapolation_area/a.top.footprint.area*100:.2f}%)','',*a.messages,
                       '', 'Brak ostrzeżeń nie stanowi potwierdzenia dokładności pomiaru ani poprawności układu wysokościowego.']
@@ -388,6 +436,9 @@ class App(ctk.CTk):
     def clear_preview(self):
         self.preview_mesh = None
         self.preview_data = None
+        # CTkLabel 5.2.2 leaves its Tk image name in place for image=None.
+        # Clear that reference before the previous CTkImage can be released.
+        self.preview._label.configure(image='')
         self.preview.configure(image=None,text='Wykonaj analizę wybranej powierzchni góry.')
 
     def set_preview(self, data):
@@ -448,6 +499,9 @@ class App(ctk.CTk):
             return
         exports = self.workflow.analysis.exports
         dialog = ctk.CTkToplevel(self)
+        set_window_icon(dialog)
+        # CTkToplevel 5.2.2 unconditionally installs its own icon after 200 ms.
+        dialog.after(250,lambda:set_window_icon(dialog) if dialog.winfo_exists() else None)
         dialog.title('Wybierz powierzchnię do LandXML')
         dialog.geometry('480x180')
         dialog.transient(self)
@@ -472,6 +526,10 @@ class App(ctk.CTk):
         if r is None:
             return
         title,when = self.report_title.get(),self.report_date.get()
+        if not title.strip():
+            messagebox.showerror('Dane raportu','Podaj nazwę obiektu lub hałdy.',parent=self)
+            return
+        location,contractor = self.report_location.get(),self.report_contractor.get()
         try:
             date.fromisoformat(when)
         except ValueError:
@@ -480,10 +538,14 @@ class App(ctk.CTk):
         path = filedialog.asksaveasfilename(parent=self,title='Zapisz raport PDF',defaultextension='.pdf',filetypes=[('PDF','*.pdf')])
         if not path:
             return
-        mesh,angle = self.workflow.analysis.top,self.angle
+        analysis,angle = self.workflow.analysis,self.angle
+        mesh = analysis.top
         def work():
-            preview = render(mesh,angle,False)
-            export_pdf(path,title,when,r,preview,angle)
+            preview = lambda width,height: render(mesh,angle,False,report=True,height=8*height/width)
+            export_pdf(path,title,when,r,preview,angle,location=location,contractor=contractor,
+                       reference_name=analysis.bottom.name if analysis.bottom else None,
+                       reference_level=analysis.options.level,
+                       filled_bottom=bool(r.mode == 'A' and analysis.options.fill_bottom and analysis.bottom and analysis.bottom.modified))
         self.start_job('Generowanie raportu PDF…',work,lambda _: self.export_done(path))
 
     def export_done(self,path):
@@ -492,6 +554,7 @@ class App(ctk.CTk):
 
     def help(self):
         messagebox.showinfo('Pomoc | HAŁDA',
+            f'SaiyanPile {__version__}\n\n'
             '1. Wybierz tryb i powierzchnie LandXML TIN.\n2. Naciśnij Analiza i przeczytaj komunikaty.\n'
             '3. Opcjonalnie zaznacz wypełnienie dziur i wykonaj analizę ponownie.\n'
             '4. Jeżeli brakuje pokrycia zewnętrznego dołu, zaakceptuj ekstrapolację.\n5. Oblicz i eksportuj wyniki.\n\n'
@@ -501,7 +564,7 @@ class App(ctk.CTk):
             'Obwiednia: triangulacja ograniczona rzeczywistym obrysem, wysokości z jego punktów. '
             'Ekstrapolacja: wysokości najbliższych odcinków brzegu, bez przedłużania nachylenia. '
             'Dziury: triangulacja ich obwodów. Przerwy otwarte do zewnętrza nie są wykrywane jako dziury.\n\n'
-            'Podgląd może być próbkowany do 20 000 trójkątów. Pełna siatka zawsze służy obliczeniom.\n'
+            'Podgląd i raport rysują wszystkie trójkąty TIN. Gęsta siatka jest rysowana bez linii krawędzi.\n'
             'Dokumentacja metod, ograniczeń i walidacji znajduje się w README.md oraz docs/ARCHITEKTURA.md.',parent=self)
 
     def close(self):

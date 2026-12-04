@@ -4,13 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "saiyanpile"
-version = "0.1.0"
 description = "Lokalna analiza objętości hałd LandXML TIN"
 requires-python = ">=3.11"
-dynamic = ["dependencies"]
+dynamic = ["dependencies", "version"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}
+version = {attr = "saiyanpile._version.__version__"}
+
+[tool.setuptools.package-data]
+saiyanpile = ["assets/*.png", "assets/*.ico"]
 
 [tool.setuptools.packages.find]
 include = ["saiyanpile*"]

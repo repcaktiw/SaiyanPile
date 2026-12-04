@@ -1,6 +1,8 @@
 # HAŁDA | SaiyanPile
 
-Lokalna aplikacja Windows do objętości hałd na trójkątnych powierzchniach LandXML. CustomTkinter, motywy jasny i ciemny, obliczenia niezależne od GUI. Wersja 0.1.0, pierwsza implementacja do walidacji na danych terenowych.
+Lokalna aplikacja Windows do objętości hałd na trójkątnych powierzchniach LandXML. CustomTkinter, motywy jasny i ciemny, obliczenia niezależne od GUI. Jedyne źródło wersji: `saiyanpile/_version.py`; korzystają z niego pakiet Python, okno, pomoc i metadane pliku EXE. Wersję źródeł można sprawdzić przez `python main.py --version`.
+
+Logo i ikony znajdują się w `saiyanpile/assets`. Plik ICO zawiera rozmiary od 16 do 256 px. Po zmianie grafiki uruchom `python tools/prepare_branding.py "ścieżka/do/logo.png"`, następnie zbuduj EXE. Budowanie nie wymaga prywatnego katalogu `_INFO`.
 
 ## Uruchomienie
 
@@ -51,7 +53,9 @@ Przyszłe dane kontrolne dodawaj do `tests/data/validation.json`; instrukcja i f
 Gotowy pojedynczy plik po kompilacji: **`dist/SaiyanPile.exe`**. Zawiera interpreter, Tcl/Tk, CustomTkinter, biblioteki obliczeniowe, czcionki i eksport PDF. Nie wymaga instalacji Pythona ani dostępu do internetu na komputerze odbiorcy.
 
 ```powershell
-# Automatycznie: osobne środowisko .venv-build, zależności, testy i PyInstaller
+# Automatycznie: wykrycie Pythona 3.11-3.13 (64-bit), osobne środowisko, testy i PyInstaller
+./build.ps1
+# albo ze wskazaniem interpretera
 ./build.ps1 -PythonPath 'C:/ścieżka/do/python.exe'
 # albo w już przygotowanym środowisku
 .venv313/Scripts/python.exe -m PyInstaller --noconfirm SaiyanPile.spec
@@ -59,6 +63,8 @@ Gotowy pojedynczy plik po kompilacji: **`dist/SaiyanPile.exe`**. Zawiera interpr
 Start-Process -FilePath ./dist/SaiyanPile.exe -ArgumentList '--self-test output/selftest_exe' -Wait -WindowStyle Hidden
 Get-Content output/selftest_exe/selftest.json
 ```
+
+Skrypt preferuje `.venv313`, następnie sprawdza dostępne interpretery, instalacje pyenv i launcher `py`. Aktywne środowisko z nieobsługiwanym Pythonem nie blokuje automatycznego wyboru. Jawny `-PythonPath` jest sprawdzany przed instalacją. Środowiska budowania są oddzielone według wersji, np. `.venv-build-3.13`; stary katalog `.venv-build` pozostaje nietknięty. Instalowane są wyłącznie gotowe koła, aby brak zgodnej paczki nie uruchamiał kompilacji NumPy ze źródeł.
 
 Wersja katalogowa: `./build.ps1 -PythonPath '…/python.exe' -OneDir`; wynik `dist/SaiyanPile/SaiyanPile.exe`. Alternatywnie ustaw `$env:SAIYANPILE_ONEDIR='1'` przed uruchomieniem PyInstaller. Wersja katalogowa ułatwia diagnostykę i wymianę bibliotek DLL. Plik pojedynczy przy starcie rozpakowuje zależności do katalogu tymczasowego, więc pierwsze uruchomienie może trwać kilka sekund. Dystrybucja nie jest podpisana cyfrowo. Zachowaj informacje licencyjne bibliotek przy dalszym udostępnianiu. Szczegóły: [docs/ARCHITEKTURA.md](docs/ARCHITEKTURA.md).
 
@@ -68,6 +74,8 @@ Budowanie wymaga Windows i wcześniej pobranych pakietów. Instalacja offline: p
 
 Źródłowe TIN nie są odtwarzane z chmury punktów. Przecięcia trójkątów obu modeli dzielą obszar na części, na których różnica wysokości jest liniowa. Dodatnią i ujemną część całkujemy oddzielnie po przecięciu poziomem zerowym. Obwiednia i dziury używają triangulacji ograniczonej krawędziami, bez otoczki wypukłej. Ekstrapolacja bierze wysokości z najbliższych odcinków brzegu, a następnie tworzy liniową siatkę w brakującym obszarze; nie przedłuża nachylenia terenu. Każde uzupełnienie to oszacowanie, a nie odtworzenie pomierzonego terenu.
 
-Wymagany jest jednoznaczny teren 2,5D (jedna wysokość dla XY), nie bryła z nawisami. Brak automatycznej transformacji układów, przeliczania jednostek, importu DXF oraz zapisu projektu. Wykrywane są zamknięte dziury w sumie trójkątów; luk połączonych z zewnętrzem nie można wiarygodnie rozpoznać jako ubytków. Małe lub bardzo wąskie trójkąty oraz niezgodność datum wysokościowego wymagają kontroli w danych źródłowych. Podgląd powyżej 20 000 trójkątów pokazuje próbkę, która może mieć wizualne przerwy; obliczenia zawsze używają pełnego TIN. Dokładność geodezyjna i wydajność dla milionów trójkątów nie zostały potwierdzone.
+Wymagany jest jednoznaczny teren 2,5D (jedna wysokość dla XY), nie bryła z nawisami. Brak automatycznej transformacji układów, przeliczania jednostek, importu DXF oraz zapisu projektu. Wykrywane są zamknięte dziury w sumie trójkątów; luk połączonych z zewnętrzem nie można wiarygodnie rozpoznać jako ubytków. Małe lub bardzo wąskie trójkąty oraz niezgodność datum wysokościowego wymagają kontroli w danych źródłowych. Podgląd i PDF rysują wszystkie trójkąty źródłowego TIN, bez limitu 20 000 i bez sztucznych przerw. Dla gęstych siatek wyłączane są tylko linie krawędzi. Metodę oraz pomiary na rzeczywistych modelach opisano w [docs/PODGLAD.md](docs/PODGLAD.md). Dokładność geodezyjna i wydajność dla milionów trójkątów nie zostały potwierdzone.
 
-Kod: `saiyanpile/model.py`, `landxml.py`, `engine.py`, `workflow.py`, `gui.py`, `view.py`, `report.py`. Szczegółowe decyzje, źródła dokumentacji bibliotek i licencje: [docs/ARCHITEKTURA.md](docs/ARCHITEKTURA.md). Log błędów aplikacji: `%TEMP%/SaiyanPile/application.log`.
+W zakładce **Analiza** układ zadeklarowany, sugestie z wartości XY i ręczny wybór są pokazywane oddzielnie. Zakładka **Układy i osie** pozwala zadeklarować EPSG:2176–2180 oraz jawnie wskazać kolejność zapisu NE/EN. Zmiana wyboru wymaga ponownej analizy. Szacowanie działa offline przez pyproj/PROJ; nie potwierdza CRS i nie transformuje danych. Diagnostyka pozostaje w aplikacji, a sugestie nie są zapisywane jako pewne w eksporcie. Reguły, ograniczenia i pakowanie: [docs/CRS.md](docs/CRS.md).
+
+Kod: `saiyanpile/model.py`, `landxml.py`, `crs.py`, `engine.py`, `workflow.py`, `gui.py`, `view.py`, `report.py`. Szczegółowe decyzje, źródła dokumentacji bibliotek i licencje: [docs/ARCHITEKTURA.md](docs/ARCHITEKTURA.md). Log błędów aplikacji: `%TEMP%/SaiyanPile/application.log`.

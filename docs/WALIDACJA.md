@@ -65,3 +65,7 @@ Surowe wyniki: `output/benchmark_20000.json`, `output/benchmark_100352.json`. R�
 5. Duże, nieregularne modele, długie sesje, skrajne zakresy współrzędnych, DPI i czysty komputer Windows bez Pythona.
 
 To są ograniczenia przeprowadzonej weryfikacji, a nie przesłanki do przedstawiania częściowego wyniku jako pełnego. Aplikacja raportuje obszar obliczeń, pominięcia i operacje szacunkowe.
+
+## Uzupełnienie 04.12.2026 - dane rzeczywiste i podgląd
+
+Po dostarczeniu `_haldy` sprawdzono rysowanie wszystkich 12 plików, do 191 353 trójkątów, i usunięto próbkowanie 20 tys. ścian w GUI/PDF. Aktualny zestaw ma **30 testów zaliczonych, 1 pominięty**. Pominięta pozostaje walidacja objętości z zewnętrznym znanym wynikiem: dostarczone modele pozwalają badać renderer, ale nie zawierają niezależnych wzorców objętości. Opis zmiany, wyniki pomiarów i zakres kontroli: [PODGLAD.md](PODGLAD.md).

@@ -8,3 +8,4 @@ Pillow==12.0.0
 pyinstaller==6.17.0
 pytest==9.0.1
 pypdf==6.4.1
+pyproj==3.7.2

@@ -1,0 +1,232 @@
+"""Known locations, untrusted metadata, axes, non-mutating offline diagnostics."""
+import json
+import socket
+import numpy as np
+import pytest
+from pyproj import CRS, Transformer, network
+from saiyanpile.crs import diagnose, parse_metadata, with_interpretation, SAMPLE_LIMIT
+from saiyanpile.landxml import load, save, metadata
+from saiyanpile.model import Mesh
+from saiyanpile.engine import Options, analyze, calculate, fill_holes
+from test_engine import ring
+
+# Native ETRS89 geographic locations, projected with PROJ; stored coordinates
+# make inverse diagnostics independently checkable against known city locations.
+LOCATIONS=[
+    (2176,5470277.3954539085,5921949.857399481,14.55281,53.42854), # Szczecin
+    (2177,6426859.806273656,5808657.181162394,16.92517,52.40637), # Poznań
+    (2178,7500835.5623887675,5788454.261621828,21.01223,52.22968), # Warszawa
+    (2179,8444374.020400843,5889234.172347468,23.16884,53.13249), # Białystok
+    (2180,531461.39860827,432639.2236529812,19.45598,51.75925), # Łódź
+]
+
+
+def at(e,n,z=2,declared=None,swapped=False):
+    points=np.array([[e,n,z],[e+1,n,z],[e+1,n+1,z],[e,n+1,z]])
+    if swapped: points=points[:,[1,0,2]]
+    return Mesh('Próba',points,[[0,1,2],[0,2,3]],'meter',declared)
+
+
+def declaration(**attrs):
+    return parse_metadata([json.dumps({'attributes':attrs,'text':''},ensure_ascii=False)])
+
+
+@pytest.mark.parametrize('code,e,n,lon,lat',LOCATIONS)
+@pytest.mark.parametrize('swapped',[False,True])
+def test_five_known_locations_and_both_axis_orders(code,e,n,lon,lat,swapped):
+    m=at(e,n,swapped=swapped)
+    points,faces=m.points.copy(),m.faces.copy()
+    d=diagnose(m)
+    order='EN' if swapped else 'NE'
+    c=next(c for c in d.candidates if c.code==f'EPSG:{code}' and c.axis_order==order)
+    assert c.longitude_range[0]==pytest.approx(lon,abs=.0001)
+    assert c.latitude_range[0]==pytest.approx(lat,abs=.0001)
+    assert d.declared is None and m.crs is None
+    np.testing.assert_array_equal(m.points,points)
+    np.testing.assert_array_equal(m.faces,faces)
+
+
+def test_declaration_status_and_contradiction():
+    _,e,n,_,_=LOCATIONS[1]
+    m=at(e,n,declared='EPSG:2177')
+    assert diagnose(m).status.startswith('Zadeklarowany')
+    m.crs='EPSG:2176'
+    assert diagnose(m).status=='Niezgodność deklaracji i współrzędnych'
+
+
+def test_2180_axes_ambiguous_until_user_selects():
+    _,e,n,_,_=LOCATIONS[-1]
+    m=at(e,n)
+    d=diagnose(m)
+    assert {c.axis_order for c in d.candidates}=={'NE','EN'}
+    assert d.status.startswith('Niejednoznaczny')
+    chosen=with_interpretation(m,'EPSG:2180','NE')
+    assert not diagnose(chosen).status.startswith('Niejednoznaczny')
+
+
+@pytest.mark.parametrize('attrs',[
+    {'name':'PL-2000 pas 5'}, {'name':'Opis EPSG:2180 kopia'}, {'name':'2180'},
+    {'epsgCode':'2180abc'}, {'ogcWktCode':'PROJCS["Poland",AUTHORITY["EPSG","2180"]]'},
+    {'epsgCode':'2176','name':'EPSG:2177'}, {'epsgCode':'4326'},
+])
+def test_ambiguous_malformed_conflicting_or_unsupported_metadata(attrs):
+    d=declaration(**attrs)
+    assert d.code is None and d.records and d.warnings
+
+
+@pytest.mark.parametrize('attrs',[
+    {'epsgCode':'2180'}, {'name':'EPSG:2180'}, {'name':'urn:ogc:def:crs:EPSG::2180'},
+    {'ogcWktCode':CRS.from_epsg(2180).to_wkt()},
+    {'ogcWktCode':CRS.from_epsg(2180).to_wkt('WKT1_GDAL')},
+])
+def test_exact_metadata(attrs):
+    assert declaration(**attrs).code=='EPSG:2180'
+
+
+@pytest.mark.parametrize('code',[2176,2177,2178,2179,2180])
+@pytest.mark.parametrize('format',['WKT1_GDAL','WKT2_2019'])
+def test_full_wkt_definitions_for_all_supported_codes(code,format):
+    assert declaration(ogcWktCode=CRS.from_epsg(code).to_wkt(format)).code==f'EPSG:{code}'
+
+
+def test_forged_wkt_authority_is_not_accepted():
+    forged=CRS.from_epsg(2177).to_wkt().replace('ID["EPSG",2177]','ID["EPSG",2180]')
+    assert declaration(ogcWktCode=forged).code is None
+
+
+def test_nonmetric_does_not_infer_crs():
+    _,e,n,_,_=LOCATIONS[0]
+    m=at(e,n,declared='EPSG:2176');m.unit='foot'
+    d=diagnose(m)
+    assert not d.candidates and d.status.startswith('Nie oceniono')
+
+
+@pytest.mark.parametrize('e,n',[(100,200),(5500000,1000000),(-9000000,-9000000),(50000000,50000000)])
+def test_local_coordinates_and_false_zone_prefix(e,n):
+    assert not diagnose(at(e,n)).candidates
+
+
+def test_outlier_and_large_model_bounded_sampling():
+    _,e,n,_,_=LOCATIONS[2]
+    points=np.tile([e,n,2.],(200000,1))
+    points[:4]=at(e,n).points
+    points[12345,:2]=[1e9,-1e9] # deliberately between uniform sample indices
+    m=Mesh('Duży',points,[[0,1,2],[0,2,3]],'meter')
+    d=diagnose(m)
+    c=next(c for c in d.candidates if c.code=='EPSG:2178' and c.axis_order=='NE')
+    assert c.outside>=1
+    assert d.sample_count<=SAMPLE_LIMIT+4
+    assert any('odstające' in warning for warning in d.warnings)
+    assert d.span[0]>1e8
+
+
+@pytest.mark.parametrize('code,lon',[(2176,16.501),(2177,16.499),(2178,22.501),(2179,22.499)])
+def test_zone_boundary_is_soft(code,lon):
+    crs=CRS.from_epsg(code)
+    e,n=Transformer.from_crs(crs.geodetic_crs,crs,always_xy=True).transform(lon,52)
+    d=diagnose(at(e,n))
+    c=next(c for c in d.candidates if c.code==f'EPSG:{code}' and c.axis_order=='NE')
+    assert c.near_boundary>0
+
+
+@pytest.mark.parametrize('a,b',[('EPSG:2176','EPSG:2176'),('EPSG:2176','EPSG:2177'),(None,None),('EPSG:2176',None)])
+def test_model_comparison_and_unchanged_volumes(a,b):
+    _,e,n,_,_=LOCATIONS[0]
+    top,bottom=at(e,n,3,a),at(e,n,1,b)
+    analysis=analyze(top,bottom)
+    r=calculate(analysis)
+    assert r.above==pytest.approx(2)
+    assert analysis.overlap_area==pytest.approx(1)
+    assert set(analysis.spatial)=={'top','bottom'}
+    if a is None or b is None:
+        assert any('Brak informacji' in m for m in analysis.messages)
+        assert not any('Różne deklaracje' in m for m in analysis.messages)
+    elif a!=b:
+        assert any('Różne deklaracje' in m for m in analysis.messages)
+
+
+def test_explicit_choices_no_transform_and_actual_overlap():
+    _,e,n,_,_=LOCATIONS[0]
+    top,bottom=at(e,n,3),at(e,n,1)
+    selected=with_interpretation(top,'EPSG:2177')
+    assert selected.points is top.points and selected.faces is top.faces
+    assert selected.crs is None and selected.user_crs=='EPSG:2177'
+    assert calculate(analyze(selected,bottom)).above==pytest.approx(2)
+    swapped=with_interpretation(top,None,'EN')
+    np.testing.assert_array_equal(swapped.points,top.points[:,[1,0,2]])
+    np.testing.assert_array_equal(swapped.points[:,2],top.points[:,2])
+    blocked=analyze(swapped,bottom)
+    assert not blocked.can_calculate and blocked.overlap_area==0
+    both=analyze(swapped,with_interpretation(bottom,None,'EN'))
+    assert calculate(both).above==pytest.approx(2)
+    np.testing.assert_array_equal(with_interpretation(swapped,None,'NE').points,top.points)
+
+
+def test_export_preserves_three_separate_sources_and_axes(tmp_path):
+    _,e,n,_,_=LOCATIONS[0]
+    raw=at(e,n,swapped=True)
+    raw.crs_metadata=declaration(name='Niepewny model 2000 pas 5')
+    chosen=with_interpretation(raw,'EPSG:2176','EN')
+    path=tmp_path/'manual.xml'
+    save(path,[chosen])
+    restored=load(path)
+    assert restored.crs is None and restored.user_crs=='EPSG:2176'
+    assert restored.axis_order=='NE' and restored.axis_basis=='file'
+    np.testing.assert_array_equal(restored.points,chosen.points)
+    assert restored.crs_metadata.records==chosen.crs_metadata.records
+    assert '<CoordinateSystem' not in path.read_text(encoding='utf-8')
+    assert metadata(path)[2] is None
+    estimated=at(e,n)
+    assert diagnose(estimated).candidates
+    save(path,[estimated])
+    assert load(path).crs is None and load(path).user_crs is None
+
+
+def test_declared_and_manual_remain_distinct_after_export(tmp_path):
+    _,e,n,_,_=LOCATIONS[0]
+    chosen=with_interpretation(at(e,n,declared='EPSG:2176'),'EPSG:2177')
+    path=tmp_path/'mixed.xml';save(path,[chosen])
+    m=load(path)
+    assert m.crs=='EPSG:2176' and m.user_crs=='EPSG:2177'
+
+
+def test_export_extension_cannot_mask_new_conflicting_declaration(tmp_path):
+    m=at(*LOCATIONS[0][1:3],declared='EPSG:2176')
+    m.crs_metadata=declaration(epsgCode='2176')
+    path=tmp_path/'conflict.xml';save(path,[m])
+    text=path.read_text(encoding='utf-8').replace('name="EPSG:2176" epsgCode="2176"','name="EPSG:2177" epsgCode="2177"')
+    path.write_text(text,encoding='utf-8')
+    restored=load(path)
+    assert restored.crs is None
+    assert set(restored.crs_metadata.codes)=={'EPSG:2176','EPSG:2177'}
+
+
+def test_surface_specific_metadata(tmp_path):
+    path=tmp_path/'surfaces.xml'
+    pts='<Definition surfType="TIN"><Pnts><P id="1">0 0 2</P><P id="2">0 1 2</P><P id="3">1 0 2</P></Pnts><Faces><F>1 2 3</F></Faces></Definition>'
+    path.write_text('<LandXML><CoordinateSystem epsgCode="2176"/><Surfaces>'+
+                    '<Surface name="A">'+pts+'</Surface><Surface name="B"><CoordinateSystem epsgCode="2177"/>'+pts+'</Surface></Surfaces></LandXML>',encoding='utf-8')
+    assert metadata(path)[2] is None
+    assert load(path,0).crs=='EPSG:2176'
+    assert load(path,1).crs=='EPSG:2177'
+
+
+def test_generated_surfaces_preserve_user_assertion():
+    m=with_interpretation(ring(2),'EPSG:2176','NE')
+    filled=fill_holes(m)
+    assert filled.user_crs=='EPSG:2176' and filled.crs=='EPSG:2180'
+    a=analyze(m,options=Options('C'))
+    assert a.bottom.user_crs=='EPSG:2176' and a.bottom.axis_basis=='user'
+
+
+def test_offline_with_socket_connections_forbidden(monkeypatch):
+    def forbidden(*args,**kwargs):
+        raise AssertionError('Network must not be used')
+    monkeypatch.setattr(socket,'create_connection',forbidden)
+    monkeypatch.setattr(socket.socket,'connect',forbidden)
+    from saiyanpile.crs import definition
+    definition.cache_clear()
+    network.set_network_enabled(True)
+    for _,e,n,_,_ in LOCATIONS:
+        assert diagnose(at(e,n)).candidates
+    assert not network.is_network_enabled()

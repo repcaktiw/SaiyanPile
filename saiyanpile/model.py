@@ -18,6 +18,10 @@ class Mesh:
     source: str = ""
     notes: list[str] = field(default_factory=list)
     modified: bool = False
+    crs_metadata: object = None  # Declaration; kept separate from user choice
+    user_crs: str | None = None
+    axis_order: str = 'NE'  # order of the input triplet; internal points are E,N,H
+    axis_basis: str = 'standard'  # default LandXML convention, file extension, or user
 
     def __post_init__(self):
         self.points = np.asarray(self.points, dtype=np.float64).reshape(-1, 3)
@@ -119,5 +123,4 @@ def validate(mesh):
         messages.append(f"ℹ Nieużywane punkty: {unused}. Nie wpływają na pola i skrajne rzędne.")
     if mesh.unit not in ("meter", "metre", "m"):
         messages.append(f"⚠ Jednostka: {mesh.unit or 'nieznana'}. Wartości są traktowane jako metry, bez przeliczenia.")
-    messages.append(f"Układ: {mesh.crs or 'nieustalony; brak jednoznacznego EPSG:2176–2180'}. Bez transformacji.")
     return messages

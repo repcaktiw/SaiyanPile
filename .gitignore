@@ -7,6 +7,9 @@ tmp/
 output/
 *.log
 _INFO/
+_haldy/
+_haldy2/
+_haldy3/
 
 # Lokalne ustawienia edytorów i pliki systemowe
 .idea/

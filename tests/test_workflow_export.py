@@ -29,8 +29,8 @@ def test_report_text_and_polish_font(tmp_path):
     export_pdf(pdf,'Hałda ćwiczeniowa - Łódź','2026-12-03',r,png,75)
     text = '\n'.join(page.extract_text() for page in PdfReader(pdf).pages)
     assert 'Hałda ćwiczeniowa' in text and 'Łódź' in text
-    assert 'Bilans' in text and 'ostrzeżenia' in text and '75°' in text
-    assert '2026-12-03' in text and '2,00' in text
-    assert len(PdfReader(pdf).pages) >= 1
+    assert 'Bilans objętości' in text and 'Wykop' in text
+    assert '03.12.2026' in text and '2,00' in text
+    assert len(PdfReader(pdf).pages) == 1
     with pytest.raises(ValueError):
         export_pdf(pdf,'x','bad',r,png,75)

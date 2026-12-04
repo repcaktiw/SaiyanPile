@@ -4,6 +4,7 @@ from math import fsum
 import numpy as np
 import shapely
 from .model import Mesh, GeometryError, parts, holes, validate
+from .crs import diagnose, compare
 
 MODES = {"A": "Dwa modele LandXML", "B": "Model i rzędna", "C": "Odniesienie z obwiedni"}
 
@@ -47,7 +48,8 @@ def triangulate_region(region, height, template, name, note):
     if not np.isfinite(z).all():
         raise GeometryError("Interpolacja zwróciła nieprawidłowe wysokości.")
     return Mesh(name, np.column_stack((xy, z)), inverse.reshape(-1, 3), template.unit,
-                template.crs, notes=[note], modified=True)
+                template.crs, notes=[note], modified=True,crs_metadata=template.crs_metadata,
+                user_crs=template.user_crs,axis_order=template.axis_order,axis_basis=template.axis_basis)
 
 
 def combine(base, addition, label):
@@ -56,7 +58,7 @@ def combine(base, addition, label):
     faces = np.vstack((inverse[:len(base.points)][base.faces],
                        inverse[len(base.points):][addition.faces]))
     return Mesh(label, points, faces, base.unit, base.crs, base.source,
-                base.notes + addition.notes, True)
+                base.notes + addition.notes, True,base.crs_metadata,base.user_crs,base.axis_order,base.axis_basis)
 
 
 def fill_holes(mesh):
@@ -86,7 +88,8 @@ def boundary_reference(top):
                     triangles.append(np.column_stack((xy,plane(base,i,xy))))
     points, inverse = np.unique(np.asarray(triangles).reshape(-1,3),axis=0,return_inverse=True)
     return Mesh('Odniesienie z obwiedni',points,inverse.reshape(-1,3),top.unit,top.crs,
-                notes=['⚠ Odniesienie: triangulacja ograniczona zewnętrznymi obrysami, wysokości wyłącznie ich punktów. Dziury bez wypełnienia wyłączono z dziedziny. Model szacunkowy; wnętrze hałdy nie jest używane.'],modified=True)
+                notes=['⚠ Odniesienie: triangulacja ograniczona zewnętrznymi obrysami, wysokości wyłącznie ich punktów. Dziury bez wypełnienia wyłączono z dziedziny. Model szacunkowy; wnętrze hałdy nie jest używane.'],modified=True,
+                crs_metadata=top.crs_metadata,user_crs=top.user_crs,axis_order=top.axis_order,axis_basis=top.axis_basis)
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,7 @@ class Analysis:
     can_calculate: bool = True
     exports: dict[str, Mesh] = field(default_factory=dict)
     source_top_holes: float = 0
+    spatial: dict = field(default_factory=dict)
 
 
 def analyze(top, bottom=None, options=Options(), progress=lambda *_: None):
@@ -118,6 +122,7 @@ def analyze(top, bottom=None, options=Options(), progress=lambda *_: None):
     if not np.isfinite(options.level):
         raise GeometryError("Rzędna musi być skończoną liczbą.")
     messages = ["GÓRA: " + m for m in validate(top)]
+    spatial={'top':diagnose(top)}
     progress(.1, "Analiza topologii góry")
     source_holes = sum(h.area for h in holes(top))
     exports = {}
@@ -130,8 +135,8 @@ def analyze(top, bottom=None, options=Options(), progress=lambda *_: None):
         if bottom is None:
             raise GeometryError("Wczytaj model dołu.")
         messages.extend("DÓŁ: " + m for m in validate(bottom))
-        if top.crs is None or bottom.crs is None or top.crs != bottom.crs:
-            messages.append("⚠ Układy są różne lub nieznane. Sprawdź pliki. Nie wykonano transformacji; oceniamy rzeczywiste XY.")
+        spatial['bottom']=diagnose(bottom)
+        messages.extend(compare(spatial['top'],spatial['bottom']))
         if top.unit != bottom.unit:
             messages.append("⚠ Metadane jednostek modeli różnią się. Wartości traktujemy jako metry.")
         if options.fill_bottom:
@@ -146,7 +151,7 @@ def analyze(top, bottom=None, options=Options(), progress=lambda *_: None):
     else:
         bottom = None
     progress(.5, "Sprawdzanie pokrycia")
-    result = Analysis(top, bottom, options, messages, exports=exports, source_top_holes=source_holes)
+    result = Analysis(top, bottom, options, messages, exports=exports, source_top_holes=source_holes,spatial=spatial)
     if bottom is None:
         result.overlap_area = top.footprint.area
         return result

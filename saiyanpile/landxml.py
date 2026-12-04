@@ -2,11 +2,12 @@
 from array import array
 from dataclasses import dataclass
 from datetime import datetime
-import re
+import json
 from xml.sax.saxutils import quoteattr
 from defusedxml.ElementTree import iterparse
 import numpy as np
 from .model import Mesh, GeometryError
+from .crs import Declaration, parse_metadata, FEATURE_CODE, SUPPORTED
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,9 @@ class SurfaceInfo:
     points: int
     faces: int
     description: str = ''
+    crs_metadata: Declaration | None = None
+    user_crs: str | None = None
+    axis_order: str | None = None
 
 
 def events(path):
@@ -36,8 +40,12 @@ def events(path):
 
 
 def metadata(path):
-    surfaces, unit, crs_tokens = [], None, []
+    surfaces, unit, records = [], None, []
     current = None
+    cs_attributes = None
+    surface_records = []
+    feature = False
+    properties = {}
     root_seen = False
     for event, tag, attrs, value in events(path):
         if event == "start":
@@ -50,36 +58,65 @@ def metadata(path):
                 if attrs.get("elevationUnit", unit) != unit:
                     unit = f"{unit}; wysokości: {attrs['elevationUnit']}"
             elif tag == "CoordinateSystem":
-                for key, text in attrs.items():
-                    if key.lower() in ('epsgcode','epsg') and re.fullmatch(r'217[6-9]|2180',text):
-                        crs_tokens.append('EPSG:'+text)
-                    else:
-                        crs_tokens.append(text)
+                cs_attributes = dict(attrs)
             elif tag == "Surface":
                 current = [len(surfaces), attrs.get("name", "Bez nazwy"), 0, 0, attrs.get('desc','')]
+                surface_records = []
+                properties = {}
+            elif tag == 'Feature' and current is not None:
+                feature = attrs.get('code') == FEATURE_CODE
+            elif tag == 'Property' and feature:
+                properties[attrs.get('label','')] = attrs.get('value','')
         elif tag == "CoordinateSystem":
-            crs_tokens.append(value or "")
+            record=json.dumps({'attributes':cs_attributes or {},'text':value or ''},ensure_ascii=False)
+            (surface_records if current is not None else records).append(record)
+            cs_attributes=None
         elif current is not None:
             if tag == "P":
                 current[2] += 1
             elif tag == "F":
                 current[3] += 1
             elif tag == "Surface":
-                surfaces.append(SurfaceInfo(*current))
+                surfaces.append((current,list(surface_records),dict(properties)))
                 current = None
+            elif tag == 'Feature':
+                feature=False
     if not surfaces:
         raise GeometryError("Plik nie zawiera powierzchni LandXML.")
-    crs_text = ' '.join(crs_tokens)
-    codes = set(re.findall(r"EPSG\s*[:=]*\s*(217[6-9]|2180)(?!\d)", crs_text, flags=re.IGNORECASE))
-    codes.update(re.findall(r'''(?:AUTHORITY|ID)\s*\[\s*["']EPSG["']\s*,\s*["']?(217[6-9]|2180)(?!\d)''', crs_text, flags=re.IGNORECASE))
-    crs = f"EPSG:{codes.pop()}" if len(codes) == 1 else None
-    return surfaces, unit, crs
+    result=[]
+    for fields,local,props in surfaces:
+        selected=local or records
+        if props.get('originalMetadata'):
+            try:
+                original=json.loads(props['originalMetadata'])
+                # Preserve ambiguous source text instead of manufacturing a declaration.
+                if isinstance(original,list) and all(isinstance(s,str) for s in original):
+                    for s in original:
+                        if not isinstance(json.loads(s),dict):
+                            raise ValueError('Nieprawidłowe metadane źródłowe CRS')
+                    selected=list(original)+[s for s in selected if s not in original]
+            except (ValueError,TypeError):
+                raise GeometryError('Nieprawidłowe rozszerzenie metadanych CRS SaiyanPile.')
+        declaration=parse_metadata(selected)
+        manual=props.get('userCRS') or None
+        if manual is not None and manual not in SUPPORTED:
+            raise GeometryError('Nieobsługiwany ręczny CRS w rozszerzeniu SaiyanPile.')
+        axis=props.get('axisOrder') or None
+        if axis not in (None,'NE','EN'):
+            raise GeometryError('Nieprawidłowa kolejność osi w rozszerzeniu SaiyanPile.')
+        result.append(SurfaceInfo(*fields,declaration,manual,axis))
+    codes={s.crs_metadata.code for s in result}
+    crs=next(iter(codes)) if len(codes)==1 else None
+    return result, unit, crs
 
 
 def load(path, index=0, progress=lambda *_: None):
     surfaces, unit, crs = metadata(path)
     if index < 0 or index >= len(surfaces):
         raise GeometryError("Nie istnieje wybrana powierzchnia.")
+    info=surfaces[index]
+    crs=info.crs_metadata.code
+    order=info.axis_order or 'NE'
     points, mapping = array("d"), {}
     # Two passes support even Faces before Pnts and nonconsecutive string IDs.
     for pass_no in (0, 1):
@@ -104,7 +141,7 @@ def load(path, index=0, progress=lambda *_: None):
                 except ValueError as exc:
                     raise GeometryError(f"Nieprawidłowy punkt {key}: wymagane N E H.") from exc
                 mapping[key] = len(mapping)
-                points.extend((e, n, z))
+                points.extend((e, n, z) if order=='NE' else (n,e,z))
             elif active and tin and tag == "F" and pass_no == 1:
                 if attrs.get("i", "0").lower() in ("1", "true"):
                     hidden += 1
@@ -126,7 +163,8 @@ def load(path, index=0, progress=lambda *_: None):
         notes.append('Opis powierzchni: '+surfaces[index].description)
     return Mesh(surfaces[index].name, np.frombuffer(points, dtype=np.float64).reshape(-1, 3),
                 np.frombuffer(faces, dtype=np.int64).reshape(-1, 3), unit, crs, str(path), notes,
-                any('Wypełniono dziury' in n for n in notes))
+                any('Wypełniono dziury' in n for n in notes),info.crs_metadata,info.user_crs,
+                order,'file' if info.axis_order else 'standard')
 
 
 def save(path, meshes):
@@ -159,10 +197,22 @@ def save(path, meshes):
             if assumed:
                 description += f'; UWAGA: eksport przyjmuje metry bez przeliczenia. Jednostki źródłowe: {mesh.unit or "nieznane"}. Sprawdź interpretację.'
             out.write(f'<Surface name={quoteattr(mesh.name)} desc={quoteattr(description)}><Definition surfType="TIN"><Pnts>\n')
+            # Standard CoordinateSystem is reserved for source declarations.
+            # User assertions and original ambiguous metadata live in an extension.
+            original=mesh.crs_metadata or Declaration(mesh.crs)
+            extension=f'<Feature code={quoteattr(FEATURE_CODE)}>'
+            for label,value in [('userCRS',mesh.user_crs or ''),('axisOrder','NE'),
+                                ('sourceAxisOrder',mesh.axis_order),
+                                ('originalMetadata',json.dumps(original.records,ensure_ascii=False))]:
+                # An empty record set must not erase a standard declared CRS on import.
+                if label=='originalMetadata' and not original.records:
+                    continue
+                extension+=f'<Property label={quoteattr(label)} value={quoteattr(value)}/>'
+            extension+='</Feature>'
             for i, (e, n, z) in enumerate(mesh.points, 1):
                 out.write(f'<P id="{i}">{n:.17g} {e:.17g} {z:.17g}</P>\n')
             out.write('</Pnts><Faces>\n')
             for a, b, c in mesh.faces:
                 out.write(f'<F>{a + 1} {b + 1} {c + 1}</F>\n')
-            out.write('</Faces></Definition></Surface>\n')
+            out.write('</Faces></Definition>'+extension+'</Surface>\n')
         out.write('</Surfaces></LandXML>\n')
